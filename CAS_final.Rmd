@@ -1,0 +1,454 @@
+---
+title: "KI/CAS – zápočtová práce"
+author: "Filip Patera, Jaroslav Radimský, Laila Machová"
+lang: 'cs'
+output:
+  html_document:
+    toc: true
+    toc_depth: '3'
+    theme: united
+  pdf_document:
+    toc: yes
+    toc_depth: '3'
+geometry: left=2cm,right=2cm,top=2cm,bottom=2cm
+editor_options: 
+  markdown: 
+    wrap: 72
+---
+
+```{=html}
+<style>
+body {
+text-align: justify}
+</style>
+```
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+library(eurostat)
+library(TTR)
+library(zoo)
+library(forecast)
+library(dplyr)
+library(ggplot2)
+library(reshape2)
+library(knitr)
+library(lmtest)
+library(sandwich)
+library(dynlm)
+library(FinTS)
+```
+
+# 1. Zadání
+
+Obsahem práce je analýza časových řad zahrnující tyto dílčí kroky:
+
+1.  Grafické zobrazení řady + stručný komentář
+2.  Dekompozice + identifikace trendu pomocí vyhlazení řady (klouzavé
+    průměry či exponenciální vyrovnání)
+3.  Hledání optimálního modelu pro samotnou řadu (funkční zápis trendu +
+    sezónnost; pomoci mohou dynamické modely) - hledání optimálního
+    modelu typu SARIMA
+4.  Hledání optimálního modelu pomocí závislostí na jiných řadách
+    (identifikace řad, které mohou mít vliv, pomocí kroskorelační
+    funkce + dynamické modely)
+5.  Kontrolu splnění předpokladů pomocí analýzy residuí příslušných
+    modelů a úpravu modelů při nesplnění předpokladů
+6.  U vhodných modelů predikci 10 budoucích pozorování, jejich
+    vykreslení včetně intervalů spolehlivosti a komentář k výsledkům
+    (který model Vám přijde pro predikci nejlepší)
+7.  Porovnání jednotlivých modelů a závěr
+
+## 1.1 Obsah práce a dataset
+
+Z databáze Eurostat jsme si zvolili dataset `tour_occ_nim` *Noci
+strávené v ubytovacích zařízeních cestovního ruchu – měsíční data*
+(dostupné
+[zde](https://ec.europa.eu/eurostat/databrowser/view/tour_occ_nim/default/table?lang=en)).
+Analýza je zaměřena na situaci pouze v České republice pro časové období
+deseti let (od ledna 2015 do ledna 2025). Hlavní sledovaná časová řada
+představuje počty přenocování všech turistů ve všech zařízeních. Pro
+zkoumání závislosti je vytvořena časová řada představující počty
+přenocování zahraničních turistů ve všech zařízeních.
+
+### Popis datasetu `tour_occ_nim`
+
+Proměnné (sloupce):
+
+-   c_resid = země bydliště návštěvníka
+
+    -   DOM = domácí
+
+    -   FOR = cizinec
+
+    -   TOTAL = celkem
+
+-   unit = měrná jednotka
+
+    -   NR = number (počet)
+
+    -   PCH_SM = procentuální změna ve srovnání se stejným obdobím
+        předchozího roku
+
+    -   PCH_SM_2Y = procentuální změna ve srovnání se stejným obdobím
+        před dvěma lety
+
+    -   PCH_SM_19 = procentuální změna ve srovnání se stejným měsícem
+        roku 2019
+
+-   nace_r2 = klasifikace typu ubytování
+
+    -   I551 = Hotely a podobné ubytování
+
+    -   I552 = Rekreační a jiné krátkodobé ubytování
+
+    -   I553 = Kempy, parkoviště pro rekreační vozidla a parky pro
+        přívěsy
+
+    -   I551-I553 = všechny typy ubytování
+
+    -   I552_I553 = výběr kategorií I552 a I5553
+
+-   geo = kód země
+
+-   values = hodnoty
+
+# 2. Postup zpracování
+
+## 2.1 Příprava a grafické zobrazení řady
+
+Vytvoříme si časovou řadu zobrazující počet přenocování všech
+návštěvníků ve všech ubytovacích zařázeních v České republice.
+
+```{r priprava, warning=FALSE, message=FALSE}
+tourism <- get_eurostat("tour_occ_nim")
+
+# filtrování - CZ, všichni návštěvníci, všechna ubytovací zařízení, měrná jednotka počet
+tourism.cz <- tourism %>%
+  filter(geo == "CZ",
+         c_resid == "TOTAL",
+         nace_r2 == "I551-I553",
+         unit == "NR") %>%
+  arrange(TIME_PERIOD)
+
+# vytvoření časové řady (2015 až 2025)
+tourism.ts <- ts(tourism.cz$values, start=c(2015, 1), end=c(2025, 1), frequency=12)
+
+plot(tourism.ts, main="Přenocování v ČR (01/2015 – 01/2025)", ylab="Počet přenocování")
+```
+
+Z grafu vidíme, že řada vykazuje roční sezónnost. Rozptyly nejsou
+konstantní, uvažujme proto multiplikatovní model.
+
+Multiplikativní model má tvar:
+$Y_{t} = Tr_{t} * C_{t} * S_{t} * \varepsilon_{t}$, kde $Tr_{t}$ je
+dlohodobý trend, $C_{t}$ cyklická složka, $S_{t}$ sézónní složka a
+$\varepsilon_{t}$ náhodná složka.
+
+## 2.2 Dekompozice
+
+```{r dekompozice}
+tourism.ts.dec <- decompose(tourism.ts, type="multiplicative")
+plot(tourism.ts.dec)
+```
+
+#### Klouzavé průměry
+
+Metoda klouzavých průměrů slouží k vyhlazení časové řady a získání
+trendu. Ve funkci `rollmean()` nastavujeme parametr $k$ představujíc
+šířku okna při vyhlazování. Dle toho, jak detailní vyhlazení požadujeme,
+volíme tento parametr. Malé vyhlazení značí to, že vyhlazená řada
+vykazuje opačné výkyvy něž řada původní. Pro získání trendu se
+doporučuje volit $k$ jako celočíselný násobek délky sezóny (12).
+
+```{r klouzave_prumery}
+rm6 <- rollmean(tourism.ts, k=6)
+rm12 <- rollmean(tourism.ts, k=12)
+rm24 <- rollmean(tourism.ts, k=24)
+rm48 <- rollmean(tourism.ts, k=48)
+
+plot(tourism.ts)
+lines(rm6, col="red")
+lines(rm12, col="blue")
+lines(rm24, col="green")
+lines(rm48, col="purple")
+legend("topleft", legend=c("6","12","24","48"), col=c("red","blue","green","purple"), lty=1)
+```
+
+$k=6$ představuje malé vyhlazení. Trend je dobře viditelný při $k=12$ i
+$k=24$. Při velké šířce okna je vyhlazená linka příliš krátká.
+
+```{r tred}
+trend.tourism <- rollmean(tourism.ts, k = 24)
+plot(tourism.ts, col='grey', ylab='Počet přenocování', main='Trend')
+lines(trend.tourism)
+legend("topleft", legend=c("Trend", "Data"), col=c("black", "grey"), lty=1)
+```
+
+## 2.3 Optimální model pro samotnou řadu
+
+### 2.3.1 Holt-Winters
+
+```{r holt-winters}
+hw.model <- HoltWinters(tourism.ts, seasonal="multiplicative")
+hw.model
+
+plot(tourism.ts, main="Model Holt-Winters", ylab="Počet přenocování", lwd=2)
+lines(hw.model$fitted[,1], col="red", lwd=2)
+legend("topleft", legend=c("Fit", "Data"), col=c("red", "black"), lty=1)
+```
+
+Funkční zápis: $$
+\begin{aligned}
+a_t &= \alpha \frac{x_t}{s_{t-m}} + (1 - \alpha)(a_{t-1} + b_{t-1}) \\
+b_t &= \beta (a_t - a_{t-1}) + (1 - \beta) b_{t-1} \\
+s_t &= \gamma \frac{x_t}{a_t} + (1 - \gamma) s_{t-m} \\
+\hat{x}_{t+h} &= (a_t + h b_t) s_{t-m+h}
+\end{aligned}
+$$
+
+### 2.3.2 SARIMA – auto.arima + manuálně
+
+```{r acf_pacf}
+par(mfrow=c(1,2))
+acf(tourism.ts, main="ACF")
+pacf(tourism.ts, main="PACF")
+```
+
+```{r sarima_auto}
+sarima.model <- auto.arima(tourism.ts, seasonal=TRUE)
+summary(sarima.model)
+coeftest(sarima.model)
+
+manual.model <- arima(tourism.ts, order=c(0,1,1), seasonal=list(order=c(0,1,1), period=12))
+summary(manual.model)
+coeftest(manual.model)
+
+par(mfrow=c(1,1))
+plot(tourism.ts, main="SARIMA model", ylab="Počet přenocování", lwd=2)
+lines(fitted(sarima.model), col="red", lwd=2)
+lines(fitted(manual.model), col="blue", lwd=2)
+legend("topleft", legend=c("SARIMA", "Manual", "Data"), col=c("red", "blue", "black"), lty=1)
+```
+
+**Odhadnutý SARIMA model**
+
+Model: SARIMA(1,0,0)(0,1,1)[12]
+
+Koeficienty:
+
+-   AR(1): 0.6461
+-   Sezónní MA(1): -0.3134 ovnice modelu
+
+Obecná forma SARIMA(1,0,0)(0,1,1)[12]:
+
+$$(1 - \phi_1 B)(1 - B^{12}) Yt = (1 - \theta{12} B^{12}) \varepsilon_t$$
+
+Dosazením odhadnutých koeficientů:
+
+$$(1 - 0.6461 B)(1 - B^{12}) Y_t = (1 + 0.3134 B^{12}) \varepsilon_t$$
+
+Rozvinutí diferenciací:
+
+$$(Yt - Y{t-12}) - 0.6461 (Y{t-1} - Y{t-13}) = \varepsilon_{t} + 0.3134 \varepsilon{t-12}$$
+
+kde:
+
+-   $(Y_t)$ – počet přenocování v měsíci $(t)$
+
+-   $(\varepsilon\_{t})$ – náhodná chyba (white noise)
+
+-   $(B)$ lag operator $((B Yt = Y{t-1}))$
+
+-   $(\phi\_1 = 0.6461)$ – AR(1) koeficient
+
+-   $(\theta\_{12} = -0.3134)$ – sezónní MA(1) koeficient
+
+
+## 2.4 Optimální model v závislosti na jiných řadách
+
+Jako druhou řadu si volíme počty přenocování zahraničních turistů ve
+všech ubytovacách zařízeních v ČR.
+
+```{r tourism_foreign}
+foreign <- subset(tourism,
+                  geo == "CZ" &
+                    unit == "NR" &
+                    nace_r2 == "I551-I553" &
+                    c_resid == "FOR")
+foreign.ts <- ts(foreign$values, start=c(2015,1), end=c(2025,1), frequency=12)
+plot(foreign.ts)
+```
+
+#### Kroskorelační funkce
+
+Jelikož řady vykazují sezónnost a trend, což může ovlivnit výsledky
+kroskorelace ve smyslu falešně vysokých hodnot, očistíme časové řady od
+sezónní složky.
+
+```{r kroskorelace}
+cz.adj <- tourism.ts / decompose(tourism.ts, type="multiplicative")$seasonal
+foreign.adj <- foreign.ts / decompose(foreign.ts, type="multiplicative")$seasonal
+plot(cz.adj, main="Celková přenocování v ČR (sezónně očištěno)", ylab="Počet přenocování")
+
+ccf.result <- ccf(foreign.adj, cz.adj, lag.max = 24, main="Kroskorelace zahraničních turistů a celkových přenocování")
+```
+
+Z grafu vidíme, že se zde vyskytuje závislost, nejvýznmější je v lag0,
+což značí, že korelace řad je s nulovým zpožděním.
+
+### 2.4.1 Dynamický model
+
+```{r dynamicky_model}
+dynamic_model <- dynlm(cz.adj ~ L(foreign.adj, 0:3))
+summary(dynamic_model)
+AIC(dynamic_model)
+```
+
+### 2.4.2 SARIMA model s exogenní proměnnou
+
+```{r sarimax}
+sarimax_model <- auto.arima(tourism.ts, 
+                            xreg = foreign.adj, 
+                            seasonal = TRUE, 
+                            stepwise = FALSE, 
+                            approximation = FALSE)
+
+summary(sarimax_model)
+```
+
+## 2.5 Kontrola splnění předpokladů
+
+Kontrolujeme:
+
+-   normalitu reziduí
+-   nezávislot reziduí (autokorelace)
+-   homogenitu rozptylu
+
+Nezávislost reziduí zjistíme pomocí Shapiro testu (pokud je p-hodnota \<
+alfa=0.05, data nemají normální rozdělení), graficky můžeme také
+vyhodnocovat histogram reziduí. Tento předpoklad není u modelů zcela
+splněn, normalita ve většině případů lehce narušena.
+
+Přítomnost autokorelace vyhodnotíme zapomocí LJung-Boxova testu (pokud
+je p-hodnota \< alfa=0.05, vyskytuje se autokorelace). Graficky lze
+vyhodnotit z výstupu autokorelační funkce `acf()`. Předpoklad
+nezávislosti reziduí splňují všechny mmodely kromě dynamického modelu.
+
+Homogenitu rozptylu otestujeme pomocí `Archtest()` (pokud je p-hodnota
+\> alfa=0.05, rozptyl je konstatní v čase – homoskedasticita). Graficky
+můžeme vyhodnotit rezidua v čase (neměly by se vyskytovat výkyvy – změny
+v rozptylu). Tento předpoklad není splněn u modelů SARIMA (auto ani
+manuální), ostatní modely předpoklad splňují.
+
+### 2.5.1 Holt-Winters
+
+```{r}
+checkresiduals(hw.model) # splneno
+shapiro.test(residuals(hw.model)) # nesplneno
+ArchTest(residuals(hw.model), lag=12) # splneno
+```
+
+### 2.5.2 SARIMA – auto.arima
+
+```{r sarima_auto_predpoklady}
+checkresiduals(sarima.model) # splneno
+shapiro.test(residuals(sarima.model)) # nesplneno
+ArchTest(residuals(sarima.model), lag=12) # nesplneno
+```
+
+### 2.5.3 SARIMA – manuálně
+
+```{r sarima_manual_predpoklady}
+checkresiduals(manual.model) # splneno
+shapiro.test(residuals(manual.model)) # nesplneno
+ArchTest(residuals(manual.model), lag=12) # nesplneno
+```
+
+### 2.5.4 Dynamický model
+
+```{r}
+checkresiduals(dynamic_model) # nesplneno
+shapiro.test(residuals(dynamic_model)) # splneno
+ArchTest(residuals(dynamic_model), lag=12) # splneno
+```
+
+### 2.5.5 SARIMAX – SARIMA s exogenní proměnnou
+
+```{r sarimax_predpoklady}
+checkresiduals(sarimax_model) # splneno
+shapiro.test(residuals(sarimax_model)) # nesplneno
+ArchTest(residuals(sarimax_model), lag=12) # splneno
+```
+
+## 2.6 Predikce budoucích pozorování
+
+```{r predikce}
+pred_hw <- forecast(hw.model, h=10)
+plot(pred_hw, main="Predikce 10 budoucích měsíců – Holt-Winters", ylab="Počet přenocování", xlab="Rok")
+
+pred_sarima <- forecast(sarima.model, h=10)
+plot(pred_sarima, main="Predikce 10 budoucích měsíců – SARIMA", ylab="Počet přenocování", xlab="Rok")
+
+pred_manual <- forecast(manual.model, h=10)
+plot(pred_manual, main="Predikce 10 budoucích měsíců – Manuální SARIMA", ylab="Počet přenocování", xlab="Rok")
+
+# Predikce zahraničních turistů
+fit_foreign <- auto.arima(foreign.ts)
+foreign_future <- forecast(fit_foreign, h=10)$mean
+
+# Predikce SARIMAX
+pred_sarimax <- forecast(sarimax_model, xreg = foreign_future, h = 10)
+plot(pred_sarimax, main="Predikce 10 budoucích měsíců – SARIMAX", ylab="Počet přenocování", xlab="Rok")
+```
+
+## 2.7 Porovnání modelů, závěr
+
+Pro ohodnocení kvality predikcí modelů jsme si vybrali metriky RMSE a
+MAPE.
+
+RMSE (Root Mean Squared Error) vyjadřuje průměrnou velikost chyby v
+jednotkách, ve kterých jsou data. Platí, čím nižší hodnota, tí je
+predikce lepší. $$
+RMSE = \sqrt{\frac{1}{n}\sum_{t=1}^{n}(y_t - \hat{y}_t)^2}
+$$
+
+MAPE (Mean Absolute Percentage Error) vrací průměrnou relativní chybu
+(kolik procent predikce se liší od skutečnosti). Hodnoty blížicí se k 0
+značí lepší shodu.
+
+$$
+MAPE = \frac{100}{n} \sum_{t=1}^{n}\left|\frac{y_t - \hat{y}_t}{y_t}\right|
+$$ \
+
+#### Vyhodnocení přesnosti modelů
+
+```{r vyhodnoceni}
+accuracy_df <- rbind(
+  HoltWinters = accuracy(pred_hw)[,c("RMSE","MAPE")],
+  SARIMA_auto = accuracy(pred_sarima)[,c("RMSE","MAPE")],
+  SARIMA_manual = accuracy(pred_manual)[,c("RMSE","MAPE")],
+  SARIMAX = accuracy(pred_sarimax)[,c("RMSE","MAPE")]
+)
+print(accuracy_df)
+```
+
+Porovníní AIC modelů:
+
+```{r aic}
+# pro holt-winters AIC nelze použít
+aic_df <- rbind(
+  Dynamicky_model = AIC(dynamic_model),
+  SARIMA_auto = AIC(sarima.model),
+  SARIMA_manual = AIC(manual.model),
+  SARIMAX = AIC(sarimax_model)
+)
+print(aic_df)
+```
+
+Na základě porovnání přesnosti modelů (RMSE, MAPE) i informačního
+kritéria AIC se jako nejvhodnější ukázal **SARIMAX model** využívájící
+exogenní proměnnou. Tento model dokázal nejlépe zachytit strukturu
+časové řady a poskytuje nejpřesnější predikce. Ostatní modely
+(Holt-Winters, SARIMA, manuální SARIMA) dosahovaly horších výsledků jak
+z hlediska přesnosti, tak i penalizace složitosti modelu.
